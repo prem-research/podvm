@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/tinfoilsh/modelwrap"
 	"github.com/tinfoilsh/modelwrap/unwrap"
@@ -135,6 +136,24 @@ func linearActive(name string) (bool, error) {
 		}
 	}
 	return false, nil
+}
+
+// Give brief openers like udev a moment to close; never wait for the workload.
+func removeDeferred(name string, active func(string) (bool, error)) error {
+	err := command("dmsetup", "remove", "--deferred", "--noudevsync", name)
+	for deadline := time.Now().Add(time.Second); ; time.Sleep(50 * time.Millisecond) {
+		still, activeErr := active(name)
+		if activeErr != nil {
+			return errors.Join(err, activeErr)
+		}
+		// Also covers a mapping that vanished before the removal.
+		if !still {
+			return nil
+		}
+		if err != nil || time.Now().After(deadline) {
+			return err
+		}
+	}
 }
 
 func save(dir string, resources []resource) error {
@@ -260,7 +279,7 @@ func cleanup(dir string) error {
 			continue
 		}
 		if active {
-			if err = command("dmsetup", "remove", "--deferred", "--noudevsync", r.Mapper); err != nil {
+			if err = removeDeferred(r.Mapper, mapperActive); err != nil {
 				failures = append(failures, err)
 				continue
 			}
@@ -271,7 +290,7 @@ func cleanup(dir string) error {
 			continue
 		}
 		if inputActive {
-			if err = command("dmsetup", "remove", "--deferred", "--noudevsync", r.Input); err != nil {
+			if err = removeDeferred(r.Input, linearActive); err != nil {
 				failures = append(failures, err)
 				continue
 			}
