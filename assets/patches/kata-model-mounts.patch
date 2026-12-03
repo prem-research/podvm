@@ -47,10 +47,10 @@ index a362396b6..64b6a1967 100644
      let gc_procs = config.guest_components_procs;
      let launch_plan = build_coco_launch_plan(config, &initdata_return_value, gc_procs)?;
 diff --git a/src/agent/src/rpc.rs b/src/agent/src/rpc.rs
-index 279a8f152..ee6be14e1 100644
+index 279a8f152..f130b980d 100644
 --- a/src/agent/src/rpc.rs
 +++ b/src/agent/src/rpc.rs
-@@ -221,6 +221,45 @@ impl AgentService {
+@@ -221,6 +221,55 @@ impl AgentService {
      async fn do_create_container(
          &self,
          req: protocols::agent::CreateContainerRequest,
@@ -73,13 +73,23 @@ index 279a8f152..ee6be14e1 100644
 +                s.containers.remove(&cid);
 +            }
 +            drop(s);
-+            self.cleanup_container_models(&cid).await
-+                .context(format!("model rollback failed after {error:#}"))?;
-+            remove_container_resources(&mut *self.sandbox.lock().await, &cid).await
-+                .context(format!("storage rollback failed after {error:#}"))?;
++            self.release_container_resources(&cid).await
++                .context(format!("rollback failed after {error:#}"))?;
 +            return Err(error);
 +        }
 +        Ok(())
++    }
++
++    // Release storage even if model cleanup fails; the gate keeps the model
++    // state so sandbox teardown retries it.
++    async fn release_container_resources(&self, cid: &str) -> Result<()> {
++        let models = self.cleanup_container_models(cid).await;
++        let storage = remove_container_resources(&mut *self.sandbox.lock().await, cid).await;
++        match (models, storage) {
++            (Ok(()), storage) => storage,
++            (Err(models), Ok(())) => Err(models),
++            (Err(models), Err(storage)) => Err(models.context(format!("storage: {storage:#}"))),
++        }
 +    }
 +
 +    async fn cleanup_container_models(&self, cid: &str) -> Result<()> {
@@ -96,7 +106,7 @@ index 279a8f152..ee6be14e1 100644
      ) -> Result<()> {
          // create the proc_io first, in case there's some error occur below, thus we can make sure
          // the io stream closed when error occur.
-@@ -252,6 +291,14 @@ impl AgentService {
+@@ -252,6 +301,14 @@ impl AgentService {
              "receive createcontainer, storages: {:?}", &req.storages
          );
 
@@ -111,7 +121,7 @@ index 279a8f152..ee6be14e1 100644
          // Some devices need some extra processing (the ones invoked with
          // --device for instance), and that's what this call is doing. It
          // updates the devices listed in the OCI spec, so that they actually
-@@ -304,13 +351,15 @@ impl AgentService {
+@@ -304,13 +361,15 @@ impl AgentService {
          )
          .await?;
 
@@ -128,7 +138,7 @@ index 279a8f152..ee6be14e1 100644
 
          update_container_namespaces(&s, &mut oci, use_sandbox_pidns)?;
 
-@@ -373,17 +422,23 @@ impl AgentService {
+@@ -373,17 +432,23 @@ impl AgentService {
          // to ensure no resources are leaked.
          if let Err(err) = ctr.start(p).await {
              error!(sl(), "failed to start container: {:?}", err);
@@ -159,7 +169,7 @@ index 279a8f152..ee6be14e1 100644
          s.add_container(ctr);
          info!(sl(), "created container!");
 
-@@ -415,47 +470,41 @@ impl AgentService {
+@@ -415,47 +480,40 @@ impl AgentService {
          ctr.exec().await
      }
 
@@ -175,8 +185,7 @@ index 279a8f152..ee6be14e1 100644
 +            return Err(anyhow!("Invalid container id"));
 +        }
 +        drop(sandbox);
-+        self.cleanup_container_models(cid).await?;
-+        remove_container_resources(&mut *self.sandbox.lock().await, cid).await
++        self.release_container_resources(cid).await
 +    }
 +
      #[instrument]
@@ -231,7 +240,7 @@ index 279a8f152..ee6be14e1 100644
      }
 
      #[instrument]
-@@ -1544,6 +1593,19 @@ impl agent_ttrpc::AgentService for AgentService {
+@@ -1544,6 +1602,19 @@ impl agent_ttrpc::AgentService for AgentService {
          let mut sandbox = self.sandbox.lock().await;
          // destroy all containers, clean up, notify agent to exit etc.
          sandbox.destroy().await.map_ttrpc_err(same)?;
@@ -251,7 +260,7 @@ index 279a8f152..ee6be14e1 100644
          // Close get_oom_event connection,
          // otherwise it will block the shutdown of ttrpc.
          drop(sandbox.event_tx.take());
-@@ -2117,6 +2179,8 @@ fn update_container_namespaces(
+@@ -2117,6 +2188,8 @@ fn update_container_namespaces(
  }
 
  async fn remove_container_resources(sandbox: &mut Sandbox, cid: &str) -> Result<()> {
@@ -296,7 +305,7 @@ index e03aa8272..b6e1212ec 100644
          Ok(())
      }
 diff --git a/src/agent/src/storage/mod.rs b/src/agent/src/storage/mod.rs
-index 1b8b8a9ba..d22162dbc 100644
+index 1b8b8a9ba..b6bbba3c3 100644
 --- a/src/agent/src/storage/mod.rs
 +++ b/src/agent/src/storage/mod.rs
 @@ -261,7 +261,13 @@ pub async fn add_storages(

@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/tinfoilsh/modelwrap"
 	"github.com/tinfoilsh/modelwrap/unwrap"
@@ -137,6 +138,24 @@ func linearActive(name string) (bool, error) {
 	return false, nil
 }
 
+// Give brief openers like udev a moment to close; never wait for the workload.
+func removeDeferred(name string, active func(string) (bool, error)) error {
+	err := command("dmsetup", "remove", "--deferred", "--noudevsync", name)
+	for deadline := time.Now().Add(time.Second); ; time.Sleep(50 * time.Millisecond) {
+		still, activeErr := active(name)
+		if activeErr != nil {
+			return errors.Join(err, activeErr)
+		}
+		// Also covers a mapping that vanished before the removal.
+		if !still {
+			return nil
+		}
+		if err != nil || time.Now().After(deadline) {
+			return err
+		}
+	}
+}
+
 func save(dir string, resources []resource) error {
 	data, err := json.Marshal(resources)
 	if err != nil {
@@ -241,13 +260,14 @@ func cleanup(dir string) error {
 	if err = decode(strings.NewReader(string(data)), &resources); err != nil {
 		return err
 	}
+	// Workload processes may still hold the model; the kernel frees it on last close.
 	var failures []error
 	for i := len(resources) - 1; i >= 0; i-- {
 		r := resources[i]
 		if r.Mount != filepath.Join(dir, "mounts", strconv.Itoa(i)) || r.Mapper != mapperName(dir, i) || r.Input != mapperName(dir, i)+"-input" {
 			return fmt.Errorf("invalid resource record")
 		}
-		if err := syscall.Unmount(r.Mount, 0); err != nil && err != syscall.EINVAL && err != syscall.ENOENT {
+		if err := syscall.Unmount(r.Mount, syscall.MNT_DETACH); err != nil && err != syscall.EINVAL && err != syscall.ENOENT {
 			failures = append(failures, err)
 			continue
 		}
@@ -259,7 +279,7 @@ func cleanup(dir string) error {
 			continue
 		}
 		if active {
-			if err = command("veritysetup", "close", r.Mapper); err != nil {
+			if err = removeDeferred(r.Mapper, mapperActive); err != nil {
 				failures = append(failures, err)
 				continue
 			}
@@ -270,7 +290,7 @@ func cleanup(dir string) error {
 			continue
 		}
 		if inputActive {
-			if err = command("dmsetup", "remove", "--noudevsync", r.Input); err != nil {
+			if err = removeDeferred(r.Input, linearActive); err != nil {
 				failures = append(failures, err)
 				continue
 			}
@@ -285,7 +305,7 @@ func cleanup(dir string) error {
 	if err := os.Remove(filepath.Join(dir, "state.json")); err != nil {
 		return err
 	}
-	// No owned resources remain; remove empty per-container state directories.
+	// Resources are released or pending removal; remove the empty state.
 	for _, path := range []string{filepath.Join(dir, "state.tmp"), filepath.Join(dir, "mounts"), dir} {
 		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err

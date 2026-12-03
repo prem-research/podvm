@@ -2404,7 +2404,7 @@ def build_model_smoke_fixtures(temporary: Path, config: dict[str, Any]) -> list[
          "-v", f"{ROOT / 'assets/model-mount'}:/model-mount:ro", image, "bash", "-euc",
          'trap \'chown -R "$FIXTURE_UID:$FIXTURE_GID" /work/model-fixtures '
          '/work/fixture/rootfs/model-smoke 2>/dev/null || true\' EXIT; '
-         "go test -mod=readonly -run 'TestExportSmokeFixtures|TestVerifiedMountIntegration' .; "
+         "go test -mod=readonly -run 'TestExportSmokeFixtures|TestVerifiedMountIntegration|TestCleanupWhileModelInUse' .; "
          "CGO_ENABLED=0 go build -trimpath -buildvcs=false -o /work/fixture/rootfs/model-smoke /assets/model-smoke.go"])
     return json.loads((temporary / "model-fixtures/models.json").read_text())
 
