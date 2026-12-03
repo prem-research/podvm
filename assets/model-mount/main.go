@@ -241,13 +241,14 @@ func cleanup(dir string) error {
 	if err = decode(strings.NewReader(string(data)), &resources); err != nil {
 		return err
 	}
+	// Workload processes may still hold the model; the kernel frees it on last close.
 	var failures []error
 	for i := len(resources) - 1; i >= 0; i-- {
 		r := resources[i]
 		if r.Mount != filepath.Join(dir, "mounts", strconv.Itoa(i)) || r.Mapper != mapperName(dir, i) || r.Input != mapperName(dir, i)+"-input" {
 			return fmt.Errorf("invalid resource record")
 		}
-		if err := syscall.Unmount(r.Mount, 0); err != nil && err != syscall.EINVAL && err != syscall.ENOENT {
+		if err := syscall.Unmount(r.Mount, syscall.MNT_DETACH); err != nil && err != syscall.EINVAL && err != syscall.ENOENT {
 			failures = append(failures, err)
 			continue
 		}
@@ -259,7 +260,7 @@ func cleanup(dir string) error {
 			continue
 		}
 		if active {
-			if err = command("veritysetup", "close", r.Mapper); err != nil {
+			if err = command("dmsetup", "remove", "--deferred", "--noudevsync", r.Mapper); err != nil {
 				failures = append(failures, err)
 				continue
 			}
@@ -270,7 +271,7 @@ func cleanup(dir string) error {
 			continue
 		}
 		if inputActive {
-			if err = command("dmsetup", "remove", "--noudevsync", r.Input); err != nil {
+			if err = command("dmsetup", "remove", "--deferred", "--noudevsync", r.Input); err != nil {
 				failures = append(failures, err)
 				continue
 			}
@@ -285,7 +286,7 @@ func cleanup(dir string) error {
 	if err := os.Remove(filepath.Join(dir, "state.json")); err != nil {
 		return err
 	}
-	// No owned resources remain; remove empty per-container state directories.
+	// Resources are released or pending removal; remove the empty state.
 	for _, path := range []string{filepath.Join(dir, "state.tmp"), filepath.Join(dir, "mounts"), dir} {
 		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err

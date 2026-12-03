@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -411,6 +412,57 @@ func TestDescriptorSurvivesPathReplacement(t *testing.T) {
 	data, err := exec.Command("cat", descriptorPath(file)).Output()
 	if err != nil || string(data) != "original" {
 		t.Fatalf("descriptor reopened replaced input: %q %v", data, err)
+	}
+}
+
+func TestCleanupWhileModelInUse(t *testing.T) {
+	if os.Getenv("MODEL_MOUNT_INTEGRATION") != "1" {
+		t.Skip("requires privileged integration runner")
+	}
+	dir := t.TempDir()
+	m := fixture(t, filepath.Join(dir, "fixture"), "org/model@revision")
+	m.InputPath = attachReadOnly(t, m.InputPath)
+	state := filepath.Join(dir, "state")
+	if err := mountAll(state, []model{m}); err != nil {
+		t.Fatal(err)
+	}
+	// A workload process that has not exited yet keeps the model open.
+	held, err := os.Open(filepath.Join(state, "mounts/0/weights"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Close()
+	start := time.Now()
+	if err := cleanup(state); err != nil {
+		t.Fatal(err)
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Fatalf("cleanup waited %v for the busy model", elapsed)
+	}
+	if _, err := os.Stat(state); !os.IsNotExist(err) {
+		t.Fatal("state remains after cleanup")
+	}
+	// The open file still reads verified bytes until its last close.
+	data := make([]byte, 20)
+	if _, err := held.ReadAt(data, 0); err != nil || string(data) != "verified model bytes" {
+		t.Fatalf("held model read: %q: %v", data, err)
+	}
+	held.Close()
+	// Deferred removal is asynchronous.
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		mapper, mapperErr := mapperActive(mapperName(state, 0))
+		input, inputErr := linearActive(mapperName(state, 0) + "-input")
+		if mapperErr != nil || inputErr != nil {
+			t.Fatal(errors.Join(mapperErr, inputErr))
+		}
+		if !mapper && !input {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("mappings remain after last close: mapper=%v input=%v", mapper, input)
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
 }
 
